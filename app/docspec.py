@@ -6,7 +6,15 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
-Action = Literal["chat", "pdf_report", "docx_document", "presentation", "edit_file", "image"]
+Action = Literal[
+    "chat",
+    "pdf_report",
+    "docx_document",
+    "presentation",
+    "edit_file",
+    "image",
+    "pptx_qa",
+]
 
 
 class Intent(BaseModel):

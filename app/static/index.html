@@ -7,7 +7,7 @@
     <meta name="api-base" content="" />
     <title>Inference Platform</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9A%A1%3C/text%3E%3C/svg%3E" />
-    <link rel="stylesheet" href="/assets/css/style.css?v=5" />
+    <link rel="stylesheet" href="/assets/css/style.css?v=6" />
     <script
       src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"
       defer
@@ -138,6 +138,10 @@
                 <strong>Present</strong>
                 <span>an Admind slide deck</span>
               </button>
+              <button class="suggestion" data-prompt="QA these two decks — make sure nothing got lost from the client original.">
+                <strong>QA</strong>
+                <span>original vs redesigned PPTX</span>
+              </button>
               <button class="suggestion has-icon" data-action="upload">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <rect x="3" y="3" width="18" height="18" rx="2"/>
@@ -166,6 +170,7 @@
             <button type="button" class="output-chip" data-mode="docx_document" title="Editable Word document">Word</button>
             <button type="button" class="output-chip" data-mode="presentation" title="Admind-branded PowerPoint deck">Slides</button>
             <button type="button" class="output-chip" data-mode="edit_file" title="Edit the attached file, or revise the last generated one">Edit file</button>
+            <button type="button" class="output-chip" data-mode="pptx_qa" title="Content-parity QA: original client PPTX vs redesigned PPTX">QA slides</button>
             <button type="button" class="output-chip" data-mode="image" title="Generate an image">Image</button>
           </div>
           
@@ -255,6 +260,6 @@
       </div>
     </div>
 
-    <script src="/assets/js/app.js?v=5" defer></script>
+    <script src="/assets/js/app.js?v=6" defer></script>
   </body>
 </html>

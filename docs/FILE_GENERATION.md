@@ -108,6 +108,7 @@ Uploaded files are also text-extracted with `ingest.parse_bytes` so the model ca
 | `presentation` | `deck_client.create_job` → `deck_job` event |
 | `edit_file` | `EditPlan` → `file_edit.apply_edit` (PDF → regenerate report) |
 | `image` | `images.generate_image` |
+| `pptx_qa` | Claude skill port: extract both PPTX → font/language audit → LLM substance compare → markdown/zip ([`PPTX_CONTENT_QA.md`](PPTX_CONTENT_QA.md)) |
 | `chat` | `{"type":"chat"}` → browser falls back to `/api/chat` |
 
 SSE events: `progress`, `warning`, `keepalive`, `file`, `deck_job`, `error`, `done`.

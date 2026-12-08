@@ -35,6 +35,7 @@ from docspec import (
 from file_edit import EDITABLE_EXTENSIONS, MIME, TEXT_EXTENSIONS, apply_edit, edited_name, extension
 from images import MAX_REPORT_IMAGES, ImageError, generate_image, images_available
 from llm_structured import structured
+from pptx_qa import pair_decks, pptx_qa_available, run_pptx_qa, wants_pptx_qa
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,15 @@ CONTEXT_CHARS_SECTION = int(os.getenv("CREATE_SECTION_CONTEXT_CHARS", "24000"))
 DECK_ENGINE_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".xlsm", ".csv", ".txt", ".md", ".json",
                           ".png", ".jpg", ".jpeg", ".webp"}
 
-ACTIONS: tuple[str, ...] = ("chat", "pdf_report", "docx_document", "presentation", "edit_file", "image")
+ACTIONS: tuple[str, ...] = (
+    "chat",
+    "pdf_report",
+    "docx_document",
+    "presentation",
+    "edit_file",
+    "image",
+    "pptx_qa",
+)
 
 _CREATE_VERB = (
     r"(create|make|generate|produce|build|write|draft|prepare|design|export|turn .* into|convert|"
@@ -66,9 +75,11 @@ _EDIT = (
 _IMAGE_WORDS = r"(image|picture|illustrat|photo|visual|drawing|graphic|obraz|ilustracj|zdj[eę]|grafik|rysun)"
 
 
-def wants_file(prompt: str, has_files: bool) -> bool:
+def wants_file(prompt: str, has_files: bool, pptx_count: int = 0) -> bool:
     """Cheap prefilter so ordinary chat messages never pay for an extra LLM call."""
     p = prompt.lower()
+    if wants_pptx_qa(prompt, pptx_count):
+        return True
     if re.search(_CREATE_VERB, p) and re.search(_FILE_NOUN, p):
         return True
     return has_files and bool(re.search(_EDIT, p))
@@ -175,12 +186,15 @@ class Creator:
             "Classify what the user wants. Actions: chat (answer in the conversation, no file), "
             "pdf_report (a PDF report/document/ebook), docx_document (an editable Word document), "
             "presentation (slides / deck / PowerPoint), edit_file (change a file the user attached, "
-            "or revise the file generated earlier), image (a standalone picture). "
-            "Only choose a file action when the user clearly asks for a file. "
+            "or revise the file generated earlier), image (a standalone picture), "
+            "pptx_qa (content-parity QA between an original client .pptx and a redesigned .pptx — "
+            "also when they ask to check fonts/proofing language / nothing got lost). "
+            "Only choose a file action when the user clearly asks for a file or a QA check. "
             "wants_images is true only when the user explicitly asks for images or illustrations inside the file."
         )
         user = (
             f"Message: {p}\n\nAttached files: {', '.join(f.name for f in req.files) or 'none'}\n"
+            f"Attached PPTX count: {sum(1 for f in req.files if extension(f.name) == '.pptx')}\n"
             f"A previously generated file exists: {'yes (' + req.previous_kind + ')' if req.previous_markdown else 'no'}"
         )
         try:
@@ -204,6 +218,9 @@ class Creator:
             )
         if req.action in ACTIONS:
             intent.action = req.action  # type: ignore[assignment]
+        pptx_n = sum(1 for f in req.files if extension(f.name) == ".pptx")
+        if intent.action == "chat" and wants_pptx_qa(p, pptx_n):
+            intent.action = "pptx_qa"  # type: ignore[assignment]
         intent.wants_images = intent.wants_images and asks_for_images(p)
         intent.target_pages = intent.target_pages or _number_before(p, r"pages?|stron|str\.")
         intent.slide_count = intent.slide_count or _number_before(p, r"slides?|slajd")
@@ -212,8 +229,11 @@ class Creator:
         return intent
 
     async def run(self, req: CreateRequest) -> AsyncIterator[dict]:
+        pptx_n = sum(1 for f in req.files if extension(f.name) == ".pptx")
         explicit = req.action in ACTIONS and req.action != "chat"
-        if not explicit and not wants_file(req.prompt, bool(req.files) or bool(req.previous_markdown)):
+        if not explicit and not wants_file(
+            req.prompt, bool(req.files) or bool(req.previous_markdown), pptx_n
+        ):
             yield {"type": "chat"}
             return
         yield _progress("Understanding the request…", 2)
@@ -234,6 +254,31 @@ class Creator:
         elif action == "image":
             async for ev in self._image(req, intent):
                 yield ev
+        elif action == "pptx_qa":
+            async for ev in self._pptx_qa(req):
+                yield ev
+
+    async def _pptx_qa(self, req: CreateRequest) -> AsyncIterator[dict]:
+        if not pptx_qa_available():
+            yield {"type": "error", "message": "PPTX content QA skill is not installed on this server."}
+            return
+        pair = pair_decks(req.files)
+        if pair is None:
+            yield {
+                "type": "error",
+                "message": (
+                    "Attach two .pptx files: the original client deck and the redesigned deck. "
+                    "Name them clearly (e.g. client-original.pptx and redesign.pptx) if order is ambiguous."
+                ),
+            }
+            return
+        yield {
+            "type": "progress",
+            "message": f"Using original={pair.original_name}, redesigned={pair.new_name}",
+            "pct": 6,
+        }
+        async for ev in run_pptx_qa(self.client, self.model, pair, req.prompt):
+            yield ev
 
     # ---------- reports (PDF / DOCX) ----------
 

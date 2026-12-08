@@ -38,6 +38,7 @@ from creator import CreateRequest, Creator, UploadedFile
 from file_edit import EDITABLE_EXTENSIONS
 from images import images_available
 from orchestrator import QueueFullError
+from pptx_qa import pptx_qa_available
 from router import BackendConfig, ModelRouter
 
 logging.basicConfig(level=logging.INFO)
@@ -498,6 +499,7 @@ async def create_capabilities() -> dict[str, Any]:
         "docx": True,
         "presentation": deck_client.deck_available(),
         "images": images_available(),
+        "pptx_qa": pptx_qa_available(),
         "editable_extensions": sorted(EDITABLE_EXTENSIONS | {".pdf"}),
     }
 
@@ -686,6 +688,7 @@ async def health() -> dict[str, Any]:
             "docx": True,
             "presentation": deck_client.deck_available(),
             "images": images_available(),
+            "pptx_qa": pptx_qa_available(),
         },
     }
 

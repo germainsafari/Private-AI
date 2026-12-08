@@ -265,6 +265,7 @@ The model can now hand back files you download straight from the chat:
 | **Presentation** | Admind deck engine (Ppttx maker) | Full brand template, slide previews in chat |
 | **Edit a file** | attach DOCX / PPTX / XLSX / TXT / MD / CSV / JSON and say what to change | Find-and-replace keeps fonts, bold and layout; PDFs are regenerated as a branded report |
 | **Image** | optional OpenAI-compatible image API | Only when you ask; also inside reports ("with illustrations") |
+| **QA slides** | Claude `pptx-content-qa` skill (vendored) | Attach original + redesigned PPTX; short parity + font/language report ([`docs/PPTX_CONTENT_QA.md`](docs/PPTX_CONTENT_QA.md)) |
 
 Pick **Auto** (detects "create a 10-page PDF…", "przygotuj prezentację…") or force an output with the chips above the composer. Follow-ups like *"add a section on risks"* revise the last file. Generated files live in the browser (IndexedDB), not on the server. Details: [`docs/FILE_GENERATION.md`](docs/FILE_GENERATION.md).
 

@@ -780,10 +780,13 @@
     /(pdf|docx|word|document|report|whitepaper|brief|ebook|e-book|presentation|deck|slides?|pptx|powerpoint|image|picture|illustration|logo|poster|banner|file|raport|dokument|prezentacj|slajd|obraz|ilustracj|grafik|plik|zdj[eę]ci)/i;
   const EDIT_VERB =
     /\b(edit|update|revise|rewrite|fix|correct|change|modify|translate|proofread|shorten|extend|add|remove|edytuj|popraw|zmie[nń]|zaktualizuj|przet[lł]umacz|skr[oó][cć]|rozszerz|dodaj|usu[nń])\b/i;
+  const QA_HINT =
+    /\b(qa|content[\s-]?parity|parity\s+check|compare|double[\s-]?check|nothing\s+got\s+lost|content\s+matches|check\s+(the\s+)?(fonts?|proofing|language)|font\s+match|redesign(ed)?\s+deck)\b/i;
   const REFERS_BACK = /\b(this|above|previous|same|ten|tego|powy[zż]sz\w*|poprzedni\w*)\b/i;
   const EDITABLE_EXT = new Set([".docx", ".pptx", ".xlsx", ".txt", ".md", ".markdown", ".csv", ".json"]);
 
-  const looksLikeFileRequest = (text, hasFiles, hasArtifact) =>
+  const looksLikeFileRequest = (text, hasFiles, hasArtifact, pptxCount = 0) =>
+    (pptxCount >= 2 && QA_HINT.test(text)) ||
     (CREATE_VERB.test(text) && FILE_NOUN.test(text)) ||
     ((hasFiles || hasArtifact) && EDIT_VERB.test(text));
 
@@ -829,7 +832,16 @@
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   };
 
-  const KIND_LABEL = { pdf: "PDF", docx: "DOCX", pptx: "PPTX", xlsx: "XLSX", image: "IMG", deck: "PPTX" };
+  const KIND_LABEL = {
+    pdf: "PDF",
+    docx: "DOCX",
+    pptx: "PPTX",
+    xlsx: "XLSX",
+    image: "IMG",
+    deck: "PPTX",
+    md: "MD",
+    zip: "ZIP",
+  };
 
   const el = (tag, cls, text) => {
     const n = document.createElement(tag);
@@ -960,6 +972,7 @@
     presentation: "presentation",
     edit_file: "edit",
     image: "image",
+    pptx_qa: "PPTX content QA",
   };
 
   // Returns false when the server decides the message is ordinary chat.
@@ -1107,10 +1120,13 @@
     let c = activeChat();
     if (!c) c = createChat();
     const attachments = pendingAttachments.slice();
+    const pptxCount = attachments.filter((a) => /\.pptx$/i.test(a.name || a.file?.name || "")).length;
     const wantsCreate =
       content &&
       outputMode !== "chat" &&
-      (outputMode !== "auto" || looksLikeFileRequest(content, attachments.length > 0, !!latestArtifact(c)));
+      (outputMode !== "auto" ||
+        looksLikeFileRequest(content, attachments.length > 0, !!latestArtifact(c), pptxCount) ||
+        (outputMode === "auto" && pptxCount >= 2 && QA_HINT.test(content)));
     if (wantsCreate) return runCreate(c, content, attachments, outputMode);
     return sendChat(c, content, attachments);
   };
@@ -1125,6 +1141,7 @@
       docx_document: "Describe the Word document…",
       presentation: "Describe the presentation (topic, audience, number of slides)…",
       edit_file: "Attach a file (or use the last generated one) and say what to change…",
+      pptx_qa: "Attach original + redesigned .pptx, then ask for QA (optional: full report / with screenshots)…",
       image: "Describe the image…",
     };
     els.input.placeholder = placeholders[mode] || "Message… (attach files or paste images)";
@@ -1329,7 +1346,11 @@
       const res = await fetch(apiUrl("/api/create/capabilities"));
       if (!res.ok) return;
       const caps = await res.json();
-      const hide = { presentation: !caps.presentation, image: !caps.images };
+      const hide = {
+        presentation: !caps.presentation,
+        image: !caps.images,
+        pptx_qa: caps.pptx_qa === false,
+      };
       els.outputBar?.querySelectorAll(".output-chip").forEach((b) => {
         b.classList.toggle("hidden", !!hide[b.dataset.mode]);
       });
