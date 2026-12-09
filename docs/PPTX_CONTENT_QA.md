@@ -38,6 +38,14 @@ Capabilities: `GET /api/create/capabilities` → `"pptx_qa": true`.
 
 Requires LibreOffice (`SOFFICE_PATH` or `soffice` on PATH). On Vercel this is usually **unavailable**, so production stays text-only unless you run the gateway locally. Rendering uses LibreOffice → PDF → PyMuPDF (no `pdf2image`).
 
+## Upload size
+
+Vercel rejects request bodies above about 4.5 MB (HTTP 413), which two image-heavy decks easily exceed.
+Before uploading for QA, the browser (JSZip) replaces every file under `ppt/media/`, `ppt/embeddings/`,
+`ppt/fonts/` and `docProps/thumbnail*` with a 1-byte placeholder. Slide XML, chart caches, notes and
+image positions/sizes are untouched, so the extraction and font audit are identical; in testing, two
+8.8 MB decks became 30 KB each. Screenshots (local only) still need the full files: use the API directly.
+
 ## Limits
 
 | Knob | Default |

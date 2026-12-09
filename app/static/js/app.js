@@ -785,6 +785,26 @@
   const REFERS_BACK = /\b(this|above|previous|same|ten|tego|powy[zż]sz\w*|poprzedni\w*)\b/i;
   const EDITABLE_EXT = new Set([".docx", ".pptx", ".xlsx", ".txt", ".md", ".markdown", ".csv", ".json"]);
 
+  const MAX_CREATE_UPLOAD = 4.2 * 1024 * 1024;
+  const PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+  const PPTX_HEAVY_PART = /^(ppt\/(media|embeddings|fonts)\/|docProps\/thumbnail)/i;
+
+  // Content QA reads slide XML only, so binary media can be swapped for a placeholder byte.
+  const slimPptxForQa = async (file, name) => {
+    if (!window.JSZip) return file;
+    const zip = await window.JSZip.loadAsync(file);
+    const placeholder = new Uint8Array([0]);
+    Object.keys(zip.files).forEach((path) => {
+      if (!zip.files[path].dir && PPTX_HEAVY_PART.test(path)) zip.file(path, placeholder);
+    });
+    const blob = await zip.generateAsync({
+      type: "blob",
+      compression: "DEFLATE",
+      compressionOptions: { level: 6 },
+    });
+    return blob.size < file.size ? new File([blob], name, { type: file.type || PPTX_MIME }) : file;
+  };
+
   const looksLikeFileRequest = (text, hasFiles, hasArtifact, pptxCount = 0) =>
     (pptxCount >= 2 && QA_HINT.test(text)) ||
     (CREATE_VERB.test(text) && FILE_NOUN.test(text)) ||
@@ -999,7 +1019,34 @@
     fd.append("prompt", content);
     fd.append("action", mode);
     fd.append("history", historyText(c));
-    attachments.forEach((a) => fd.append("files", a.file, a.name || a.file.name));
+    const pptxCount = attachments.filter((a) => /\.pptx$/i.test(a.name || a.file.name)).length;
+    const isQa = pptxCount >= 2 && (mode === "pptx_qa" || (mode === "auto" && QA_HINT.test(content)));
+    let uploadFiles = attachments.map((a) => ({ file: a.file, name: a.name || a.file.name }));
+    if (isQa) {
+      statusText.textContent = "Preparing decks for QA (removing images to fit the upload limit)…";
+      try {
+        uploadFiles = await Promise.all(
+          uploadFiles.map(async (u) =>
+            /\.pptx$/i.test(u.name) ? { file: await slimPptxForQa(u.file, u.name), name: u.name } : u
+          )
+        );
+      } catch (e) {
+        console.warn("pptx slimming failed", e);
+      }
+    }
+    const uploadBytes = uploadFiles.reduce((n, u) => n + (u.file.size || 0), 0);
+    if (uploadBytes > MAX_CREATE_UPLOAD) {
+      status.remove();
+      const msg =
+        `**These files are too large to send** (${formatSize(uploadBytes)}; the online version accepts about ` +
+        `${formatSize(MAX_CREATE_UPLOAD)} per request).` +
+        (isQa
+          ? " Even with images removed the decks are too big. Split them into smaller parts, or run the gateway locally."
+          : " Try smaller files, or run the gateway locally.");
+      contentEl.innerHTML = renderMarkdown(msg);
+      return;
+    }
+    uploadFiles.forEach((u) => fd.append("files", u.file, u.name));
     const prev = latestArtifact(c);
     const refersBack = mode === "edit_file" || EDIT_VERB.test(content) || REFERS_BACK.test(content);
     if (!attachments.length && prev && prev.kind !== "deck" && refersBack) {
@@ -1051,6 +1098,11 @@
         signal: abortController.signal,
       });
       if (!res.ok || !res.body) {
+        if (res.status === 413) {
+          throw new Error(
+            "The files are too large for the online version (about 4.5 MB per request). Use smaller files or run the gateway locally."
+          );
+        }
         let detail = `${res.status} ${res.statusText}`;
         try {
           detail = (await res.json()).detail || detail;
