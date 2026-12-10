@@ -156,6 +156,32 @@ def _shape_text(shape):
     return "\n".join(p.text for p in shape.text_frame.paragraphs).strip()
 
 
+_DGM_NS = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _smartart_text(shape):
+    """SmartArt text lives in a separate diagram data part, not in the slide's shape tree.
+    Without this, every SmartArt label looks 'missing' when compared against the other deck."""
+    try:
+        rel_ids = next(shape._element.iter(f"{{{_DGM_NS}}}relIds"), None)
+        if rel_ids is None:
+            return ""
+        data_part = shape.part.related_part(rel_ids.get(f"{{{_R_NS}}}dm"))
+        from lxml import etree
+
+        root = etree.fromstring(data_part.blob)
+        lines = []
+        for pt in root.iter(f"{{{_DGM_NS}}}pt"):
+            text = "".join(t.text or "" for t in pt.iter(f"{{{_A_NS}}}t")).strip()
+            if text:
+                lines.append(text)
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+
 def _extract_table(shape, transforms):
     table = shape.table
     rows = []
@@ -259,6 +285,17 @@ def extract_slide(slide, slide_index):
 
         if shape.has_chart:
             charts.append(_extract_chart(shape, transforms))
+            continue
+
+        if not shape.has_text_frame:
+            smart = _smartart_text(shape)
+            if smart:
+                text_items.append({
+                    "text": smart,
+                    "shape_id": shape.shape_id,
+                    "element_type": "smartart",
+                    "bbox_emu": _bbox(shape, transforms),
+                })
             continue
 
         if shape.has_text_frame:

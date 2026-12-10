@@ -39,8 +39,10 @@ async def structured(
     max_tokens: int = 2048,
     temperature: float = 0.4,
     retries: int = 2,
+    max_tokens_cap: int | None = None,
 ) -> T:
     extra = {"chat_template_kwargs": {"enable_thinking": False}} if DISABLE_THINKING else None
+    cap = max_tokens_cap or max_tokens
     last: Exception | None = None
     for attempt in range(retries + 1):
         resp = await client.chat.completions.create(
@@ -64,6 +66,12 @@ async def structured(
         except (ValidationError, json.JSONDecodeError) as e:
             last = e
             logger.warning("%s invalid (attempt %d): %s", schema.__name__, attempt + 1, str(e)[:300])
+            if resp.choices[0].finish_reason == "length":
+                # Truncated output cannot be repaired by asking for a fix; retry with more room.
+                if max_tokens >= cap:
+                    break
+                max_tokens = min(cap, int(max_tokens * 1.6))
+                continue
             messages = messages + [
                 {"role": "assistant", "content": text},
                 {"role": "user", "content": f"That JSON was invalid: {str(e)[:400]}. Return corrected JSON only."},

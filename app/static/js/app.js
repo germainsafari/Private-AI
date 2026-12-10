@@ -10,6 +10,7 @@
   const ACTIVE_KEY = "inference.active.v2";
   const MAX_IMAGE_SIZE = 4 * 1024 * 1024; // 4MB limit for base64 data URLs
   const MAX_FILE_SIZE = 25 * 1024 * 1024; // server ingest default
+  const MAX_PPTX_SIZE = 300 * 1024 * 1024; // QA strips media in the browser before upload
   let MAX_DIRECT_IMAGES = 4; // vLLM --limit-mm-per-prompt; refreshed from /api/ingest/formats
   let DOC_EXT = new Set([
     ".pdf",
@@ -227,8 +228,9 @@
       return;
     }
     if (isDocumentFile(file)) {
-      if (file.size > MAX_FILE_SIZE) {
-        alert(`File too large (max ${MAX_FILE_SIZE / 1024 / 1024}MB): ${file.name}`);
+      const limit = /\.pptx$/i.test(file.name) ? MAX_PPTX_SIZE : MAX_FILE_SIZE;
+      if (file.size > limit) {
+        alert(`File too large (max ${limit / 1024 / 1024}MB): ${file.name}`);
         return;
       }
       pendingAttachments.push({ kind: "document", file, name: file.name });
