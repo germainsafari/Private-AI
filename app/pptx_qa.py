@@ -3,7 +3,8 @@
 Workflow mirrors SKILL.md:
   1. extract structured content from original + redesigned decks
   1b. font + proofing-language audit on the redesigned deck
-  2–3. LLM slide alignment + substance comparison (judgment, not string equality)
+  2. slide alignment by shared content (pptx_compare.align)
+  3. code lists passages whose facts are not found; the LLM judges only those (pptx_compare)
   4. short/long markdown report; optional LibreOffice screenshots + highlights
 """
 
@@ -12,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import io
-import json
 import logging
 import os
 import re
@@ -21,19 +21,26 @@ import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal, Optional
+from typing import Any, AsyncIterator
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel, Field
 
-from llm_structured import structured
+from pptx_compare import (
+    BBox,  # noqa: F401  (re-exported)
+    QaIssue,
+    align,
+    collapse_similar,
+    find_candidates,
+    index_slide,
+    judge_group,
+    picture_checks,
+)
 
 logger = logging.getLogger(__name__)
 
 SKILL_DIR = Path(__file__).resolve().parent / "skills" / "pptx_content_qa"
-BATCH_SLIDES = int(os.getenv("PPTX_QA_BATCH_SLIDES", "5"))
 MAX_SLIDES = int(os.getenv("PPTX_QA_MAX_SLIDES", "80"))
-OUTLINE_CHARS = int(os.getenv("PPTX_QA_OUTLINE_CHARS", "220"))
+JUDGE_CONCURRENCY = int(os.getenv("PPTX_QA_JUDGE_CONCURRENCY", "4"))
 
 _QA_HINT = re.compile(
     r"\b(qa|content[\s-]?parity|parity\s+check|compare|double[\s-]?check|"
@@ -54,41 +61,6 @@ _SKIP_FMT = re.compile(
 )
 _ORIG_NAME = re.compile(r"(original|client|source|raw|before|v1|old)", re.I)
 _NEW_NAME = re.compile(r"(new|redesign|template|after|v2|final|branded|admind)", re.I)
-
-
-class BBox(BaseModel):
-    left: int
-    top: int
-    width: int
-    height: int
-
-
-class QaIssue(BaseModel):
-    original_slide: int = Field(description="1-based original slide index; 0 if formatting-only")
-    new_slide: int = Field(description="1-based redesigned slide index")
-    issue_type: Literal[
-        "Missing content",
-        "Data mismatch",
-        "Unexplained structural change",
-        "Needs verification",
-        "Relocation note",
-    ]
-    element: str = Field(description="Short label: table / title / chart / bullet / picture / notes")
-    description: str = Field(description="One-line description of what is wrong")
-    original_value: str = Field(description="Exact text or value from the original, or empty")
-    new_value: str = Field(description="What appears in the new deck, or 'not found'")
-    original_shape_id: Optional[int] = None
-    original_bbox: Optional[BBox] = None
-    new_shape_id: Optional[int] = None
-    new_bbox: Optional[BBox] = None
-
-
-class QaBatchResult(BaseModel):
-    alignments: list[str] = Field(description="e.g. 'orig 3 -> new 3-4 (split)'")
-    issues: list[QaIssue]
-    clean_pairs: list[str] = Field(description="Matched groups with no content issues")
-    ppt_team_comments_seen: list[str] = Field(description="Comment text with slide number")
-    notes: str = Field(description="Ambiguous alignment notes, empty if none")
 
 
 @dataclass
@@ -149,176 +121,6 @@ def pair_decks(files: list[Any]) -> DeckPair | None:
     return DeckPair(orig.name, orig.data, new.name, new.data)
 
 
-def _slide_compact(slide: dict) -> dict:
-    """Shrink a slide JSON for the LLM while keeping shape_id / bbox for highlights."""
-    title = slide.get("title")
-    return {
-        "index": slide["index"],
-        "title": title,
-        "text_items": slide.get("text_items") or [],
-        "tables": slide.get("tables") or [],
-        "charts": slide.get("charts") or [],
-        "notes": slide.get("notes") or "",
-        "ppt_team_comments": slide.get("ppt_team_comments") or [],
-        "flagged_yellow_unrecognized": slide.get("flagged_yellow_unrecognized") or [],
-        "images": slide.get("images") or [],
-    }
-
-
-def _batch_payload(orig: dict, new: dict, start: int, size: int) -> str:
-    o_slides = orig["slides"][start : start + size]
-    # Give the model a window of new slides around the same indices (±2) for splits/merges.
-    n_lo = max(0, start - 2)
-    n_hi = min(len(new["slides"]), start + size + 3)
-    n_slides = new["slides"][n_lo:n_hi]
-    window = {s["index"] for s in n_slides}
-    payload = {
-        "original_window": [_slide_compact(s) for s in o_slides],
-        "new_window": [_slide_compact(s) for s in n_slides],
-        "rest_of_new_deck_outline": [
-            {"index": s["index"], "text": _slide_text(s)[:OUTLINE_CHARS]}
-            for s in new["slides"]
-            if s["index"] not in window
-        ],
-        "hint": (
-            f"Compare original slides {start + 1}–{start + len(o_slides)} against the new window. "
-            "Align by substance (splits/merges allowed). Content may also have moved to slides in "
-            "rest_of_new_deck_outline; check it before calling anything missing. "
-            "Flag only real substance/number losses."
-        ),
-    }
-    return json.dumps(payload, ensure_ascii=False)
-
-
-def _slide_text(slide: dict) -> str:
-    """All comparable text of one extracted slide, flattened."""
-    parts: list[str] = []
-    title = slide.get("title") or {}
-    if title.get("text"):
-        parts.append(title["text"])
-    parts.extend(t.get("text", "") for t in slide.get("text_items") or [])
-    for table in slide.get("tables") or []:
-        parts.extend(" ".join(row) for row in table.get("rows") or [])
-    for chart in slide.get("charts") or []:
-        parts.extend(chart.get("categories") or [])
-        for series in chart.get("series") or []:
-            parts.append(str(series.get("name") or ""))
-            parts.extend(_num_variants(v) for v in series.get("values") or [] if v is not None)
-    parts.append(slide.get("notes") or "")
-    parts.extend(c.get("text", "") for c in slide.get("ppt_team_comments") or [])
-    return re.sub(r"\s+", " ", " ".join(p for p in parts if p)).strip()
-
-
-def _num_variants(v: Any) -> str:
-    """Chart values are raw floats (0.42); slides usually print them as 42% or 0.42."""
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return str(v)
-    out = {f"{f:g}", f"{round(f, 1):g}", f"{round(f):g}"}
-    if abs(f) <= 1:
-        out |= {f"{f * 100:g}", f"{round(f * 100, 1):g}", f"{round(f * 100):g}"}
-    return " ".join(out)
-
-
-_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)?|[^\W\d_]{4,}", re.U)
-
-
-def _tokens(text: str) -> set[str]:
-    return {t.replace(",", ".") for t in _TOKEN_RE.findall((text or "").lower())}
-
-
-def _coverage(value: set[str], corpus: set[str]) -> float:
-    return len(value & corpus) / len(value) if value else 0.0
-
-
-def _verify_issues(issues: list[QaIssue], orig: dict, new: dict) -> tuple[list[QaIssue], int]:
-    """Check each model finding against the extracted text so a claim it cannot back up never
-    reaches the report. Returns (kept issues, number dropped as unsupported)."""
-    o_slides = {s["index"]: _tokens(_slide_text(s)) for s in orig["slides"]}
-    n_slides = {s["index"]: _tokens(_slide_text(s)) for s in new["slides"]}
-    o_all = set().union(*o_slides.values()) if o_slides else set()
-    n_all = set().union(*n_slides.values()) if n_slides else set()
-    kept: list[QaIssue] = []
-    dropped = 0
-    for issue in issues:
-        if issue.issue_type == "Relocation note":
-            kept.append(issue)
-            continue
-        ov = _tokens(issue.original_value)
-        if len(ov) < 2:
-            if issue.issue_type == "Missing content":
-                issue.issue_type = "Needs verification"
-                issue.description += " (the model gave no exact original text to check against)"
-            kept.append(issue)
-            continue
-        if _coverage(ov, o_slides.get(issue.original_slide, set())) < 0.6 and _coverage(ov, o_all) < 0.6:
-            dropped += 1
-            logger.info("QA: dropped unsupported finding (not in original): %s", issue.description)
-            continue
-        if issue.issue_type in ("Missing content", "Unexplained structural change"):
-            best_slide, best = 0, 0.0
-            for idx, toks in n_slides.items():
-                c = _coverage(ov, toks)
-                if c > best:
-                    best_slide, best = idx, c
-            if best >= 0.9 or _coverage(ov, n_all) >= 0.95:
-                issue.issue_type = "Relocation note"
-                issue.description = f"{issue.description} (content found on new slide {best_slide})"
-                issue.new_slide = best_slide or issue.new_slide
-            elif best >= 0.5:
-                issue.issue_type = "Needs verification"
-                issue.description = f"{issue.description} (partly found on new slide {best_slide})"
-        elif issue.issue_type == "Data mismatch":
-            nums = {t for t in ov if t[0].isdigit()}
-            if nums and nums <= n_slides.get(issue.new_slide, set()):
-                dropped += 1
-                logger.info("QA: dropped mismatch whose values are present: %s", issue.description)
-                continue
-        kept.append(issue)
-    return kept, dropped
-
-
-def _system_prompt() -> str:
-    return (
-        "You are running the PowerPoint Content QA skill used by presentation designers. "
-        "Compare the ORIGINAL client deck window to the REDESIGNED deck window.\n\n"
-        "Rules (strict):\n"
-        "- Flag only dropped or altered SUBSTANCE: claims, numbers, entities, dates. "
-        "Do NOT flag paraphrasing, shortening, bullet reorder, or table↔chart as long as values match.\n"
-        "- Numbers/data need the tightest scrutiny (exact values must survive).\n"
-        "- Speaker notes moved onto the slide (or vice versa) = Relocation note, not a loss.\n"
-        "- If new text has no original text counterpart but the matched original slide has a large "
-        "picture (not a tiny logo), use issue_type 'Needs verification' — content likely lived in the image.\n"
-        "- PPT Team comments / yellow internal notes are NOT missing client content; record them in "
-        "ppt_team_comments_seen and use them to explain intentional splits/merges.\n"
-        "- Prefer matching by substance over slide number; record alignments like 'orig 3 -> new 3-4 (split)'.\n"
-        "- Fill original_bbox / new_bbox from the JSON bbox_emu when the shape is known; else null.\n"
-        "- Be honest when alignment is ambiguous: Needs verification, not a silent guess.\n"
-        "- original_value must be copied verbatim from the original JSON; never describe content "
-        "that is not in it. Only report counts (\"6 pillars\") if every item is in original_window.\n"
-        "- Keep it short: description under 30 words, at most 12 issues, alignments one line each."
-    )
-
-
-async def _compare_batch(
-    client: AsyncOpenAI, model: str, orig: dict, new: dict, start: int, size: int
-) -> QaBatchResult:
-    user = _batch_payload(orig, new, start, size)
-    return await structured(
-        client,
-        model,
-        [
-            {"role": "system", "content": _system_prompt()},
-            {"role": "user", "content": user},
-        ],
-        QaBatchResult,
-        max_tokens=6000,
-        max_tokens_cap=12000,
-        temperature=0.1,
-    )
-
-
 def _format_short(
     orig_name: str,
     new_name: str,
@@ -335,7 +137,7 @@ def _format_short(
     n = 1
     for i, issue in enumerate(issues):
         lines.append(
-            f"{n}. **Slide {issue.original_slide} -> {issue.new_slide} -- {issue.issue_type}:** "
+            f"{n}. **Slide {issue.original_slide} -> {issue.new_slide or '—'} -- {issue.issue_type}:** "
             f"{issue.description}"
         )
         if i in screenshot_lines:
@@ -408,7 +210,7 @@ def _format_long(
     ]
     for i, issue in enumerate(content_issues):
         lines.append(
-            f"| {issue.original_slide} -> {issue.new_slide} | {issue.issue_type} | "
+            f"| {issue.original_slide} -> {issue.new_slide or '—'} | {issue.issue_type} | "
             f"{issue.element} | {issue.original_value or '—'} | {issue.new_value or '—'} |"
         )
         if i in screenshot_lines:
@@ -430,7 +232,7 @@ def _format_long(
         lines.append("|---|---|---|---|---|")
         for issue in needs:
             lines.append(
-                f"| {issue.original_slide} -> {issue.new_slide} | Needs verification | "
+                f"| {issue.original_slide} -> {issue.new_slide or '—'} | Needs verification | "
                 f"{issue.element} | {issue.original_value or '—'} | {issue.new_value or '—'} |"
             )
             lines.append("")
@@ -620,62 +422,82 @@ async def run_pptx_qa(
         yield {"type": "progress", "message": "Auditing fonts and proofing language on the redesigned deck…", "pct": 28}
         fmt = await asyncio.to_thread(audit_bytes, pair.new_data, pair.new_name)
 
-    issues: list[QaIssue] = []
-    alignments: list[str] = []
-    clean: list[str] = []
-    comments: list[str] = []
-    notes: list[str] = []
-    skipped: list[int] = []
-    n_orig = len(orig["slides"])
-    n_batches = max(1, (n_orig + BATCH_SLIDES - 1) // BATCH_SLIDES)
-    last_error: Exception | None = None
+    yield {"type": "progress", "message": "Matching slides by content…", "pct": 32}
+    ow, oh = orig.get("slide_width_emu") or 0, orig.get("slide_height_emu") or 0
+    o_idx = [index_slide(s, ow, oh) for s in orig["slides"]]
+    n_idx = [index_slide(s) for s in new["slides"]]
+    new_by_index = {s.index: s for s in n_idx}
+    groups = align(o_idx, n_idx)
+    find_candidates(groups, n_idx)
 
-    for bi, start in enumerate(range(0, n_orig, BATCH_SLIDES)):
+    comments = [
+        f"{label} slide {s['index']}: {c.get('text', '')[:200]}"
+        for label, deck in (("Original", orig), ("New", new))
+        for s in deck["slides"]
+        for c in s.get("ppt_team_comments") or []
+    ]
+    alignments = [
+        f"orig {g.orig.index} -> new {', '.join(map(str, g.new)) or '(none)'}"
+        + ("" if g.confident else " (low confidence)")
+        for g in groups
+    ]
+    issues: list[QaIssue] = picture_checks(groups, new_by_index)
+    for g in groups:
+        if not g.confident and g.candidates:
+            issues.append(
+                QaIssue(
+                    original_slide=g.orig.index,
+                    new_slide=0,
+                    issue_type="Missing content",
+                    element="slide",
+                    description=(
+                        f"No new slide carries this slide's content; {len(g.candidates)} passage(s) "
+                        "were not found anywhere in the new deck."
+                    ),
+                    original_value=g.candidates[0][0].text[:200],
+                    new_value="not found",
+                )
+            )
+    if scope.long_report:
+        for g in groups:
+            for u, where in g.relocated:
+                issues.append(
+                    QaIssue(
+                        original_slide=g.orig.index,
+                        new_slide=where,
+                        issue_type="Relocation note",
+                        element=u.element,
+                        description=f"Moved to new slide {where}.",
+                        original_value=u.text[:200],
+                        new_value="present",
+                    )
+                )
+
+    to_judge = [g for g in groups if g.candidates and g.confident]
+    n_cand = sum(len(g.candidates) for g in to_judge)
+    yield {
+        "type": "progress",
+        "message": f"Matched {len(groups)} slides; reviewing {n_cand} passage(s) that changed…",
+        "pct": 40,
+    }
+    sem = asyncio.Semaphore(JUDGE_CONCURRENCY)
+
+    async def _judge(g):
+        async with sem:
+            return await judge_group(client, model, g, new_by_index, comments)
+
+    tasks = [asyncio.create_task(_judge(g)) for g in to_judge]
+    for done, fut in enumerate(asyncio.as_completed(tasks), start=1):
+        issues.extend(await fut)
         yield {
             "type": "progress",
-            "message": f"Comparing content batch {bi + 1}/{n_batches}…",
-            "pct": 30 + int(50 * bi / n_batches),
+            "message": f"Reviewed {done}/{len(tasks)} slide(s) with changes…",
+            "pct": 40 + int(45 * done / max(1, len(tasks))),
         }
-        results: list[QaBatchResult] = []
-        try:
-            results.append(await _compare_batch(client, model, orig, new, start, BATCH_SLIDES))
-        except Exception as e:
-            logger.warning("QA batch %d failed, retrying slide by slide: %s", bi + 1, str(e)[:300])
-            yield {
-                "type": "progress",
-                "message": f"Batch {bi + 1} was too large for one pass; comparing its slides one by one…",
-                "pct": 30 + int(50 * bi / n_batches),
-            }
-            for s in range(start, min(start + BATCH_SLIDES, n_orig)):
-                try:
-                    results.append(await _compare_batch(client, model, orig, new, s, 1))
-                except Exception as e2:
-                    last_error = e2
-                    logger.exception("QA slide %d failed", s + 1)
-                    skipped.append(s + 1)
-        for batch in results:
-            alignments.extend(batch.alignments)
-            clean.extend(batch.clean_pairs)
-            comments.extend(batch.ppt_team_comments_seen)
-            issues.extend(batch.issues)
-            if batch.notes.strip():
-                notes.append(batch.notes.strip())
-
-    if len(skipped) == n_orig:
-        yield {
-            "type": "error",
-            "message": f"The content comparison failed, so no report was written: {str(last_error)[:200]}",
-        }
-        return
-    if skipped:
-        yield {
-            "type": "warning",
-            "message": f"Original slide(s) {', '.join(map(str, skipped))} could not be compared automatically; check them by hand.",
-        }
-
-    issues, unsupported = _verify_issues(issues, orig, new)
-    if not scope.long_report:
-        issues = [i for i in issues if i.issue_type != "Relocation note"]
+    issues = collapse_similar(issues)
+    issues.sort(key=lambda i: (i.original_slide, i.new_slide))
+    flagged = {i.original_slide for i in issues if i.issue_type != "Relocation note"}
+    clean = [str(g.orig.index) for g in groups if g.orig.index not in flagged]
 
     fmt_entries: list[dict] = []
     for fi in fmt.get("font_issues") or []:
@@ -730,21 +552,6 @@ async def run_pptx_qa(
             scope.formatting_audit,
             screenshot_lines,
         )
-
-    if skipped:
-        head, _, body = report.partition("\n\n")
-        report = (
-            f"{head}\n\n> **Not checked:** original slide(s) {', '.join(map(str, skipped))} could not be "
-            "compared automatically. Review them by hand.\n\n" + body
-        )
-    if scope.long_report and (notes or unsupported):
-        report += "\n## Reviewer notes\n\n"
-        if unsupported:
-            report += (
-                f"- {unsupported} model finding(s) were discarded because the quoted original "
-                "content could not be found in the extracted slides.\n"
-            )
-        report += "".join(f"- {n}\n" for n in notes)
 
     stem = re.sub(r"[^\w\-]+", "_", Path(pair.new_name).stem)[:40] or "deck"
     report_name = f"content-qa-{stem}.md"

@@ -10,7 +10,10 @@ Compare an **original client `.pptx`** to a **redesigned `.pptx`**:
 
 1. Extract structured content (titles, bullets, tables, charts, notes, images, PPT Team comments) via `extract_content.py`.
 2. Audit the redesigned deck for **font drift** and **proofing language ≠ English (US)** via `check_fonts_and_language.py`.
-3. Align slides (1:1, splits, merges) and compare **substance** with the LLM — same judgment rules as the skill (paraphrase OK; dropped numbers/claims not OK).
+3. Align and compare in [`app/pptx_compare.py`](../app/pptx_compare.py), splitting the work so the local model only judges:
+   - **Alignment (code):** each original slide is matched to the new slide that shares the most distinctive words and numbers (IDF-weighted). Adjacent new slides are added only when they carry more of that slide's content (splits). Unrelated slides are never paired just because they mention the same topic.
+   - **Candidates (code):** each line, table row, chart series and note line of the original is normalised (numbering, bullets, line breaks, case and punctuation removed; box size and bold are never seen). It becomes a candidate only if its words or any of its numbers are missing from the matched new slides. Content found on a distant slide is a relocation note, not a loss.
+   - **Judgment (LLM):** for candidates only, the model answers reworded / design-only / changed / lost / needs a visual check. Findings always quote the original text from the extraction, so the model cannot invent them.
 4. Emit a **short** markdown issues list by default (or a **long** report). Optional **screenshots** when LibreOffice is available and the user asks.
 
 Defaults match the skill (do not ask): screenshots **off**, short report, formatting audit **on**. Override only when the prompt says so (`with screenshots`, `full report`, `only check content`, …).
@@ -50,8 +53,10 @@ image positions/sizes are untouched, so the extraction and font audit are identi
 
 | Knob | Default |
 | --- | ---: |
-| `PPTX_QA_BATCH_SLIDES` | 5 (LLM comparison window) |
 | `PPTX_QA_MAX_SLIDES` | 80 per deck |
+| `PPTX_QA_WORD_COVERAGE` | 0.7 (share of a passage's words that must survive to skip the LLM) |
+| `PPTX_QA_JUDGE_CHUNK` | 12 candidates per LLM call |
+| `PPTX_QA_JUDGE_CONCURRENCY` | 4 parallel LLM calls |
 
 ## Tests
 

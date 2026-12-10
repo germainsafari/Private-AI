@@ -5,7 +5,8 @@ from io import BytesIO
 from pptx import Presentation
 from pptx.util import Inches, Pt
 
-from pptx_qa import QaIssue, _verify_issues, parse_scope, pair_decks, pptx_qa_available, wants_pptx_qa
+from pptx_compare import align, find_candidates, index_slide
+from pptx_qa import parse_scope, pair_decks, pptx_qa_available, wants_pptx_qa
 from skills.pptx_content_qa.scripts.check_fonts_and_language import audit_bytes
 from skills.pptx_content_qa.scripts.extract_content import extract_deck_bytes
 
@@ -118,46 +119,80 @@ def test_extract_reads_smartart_text():
     assert any(t["element_type"] == "smartart" and "Data platform enabler" in t["text"] for t in items)
 
 
-def _deck(*slides: str) -> dict:
+def _slide(i: int, title: str, *lines: str, notes: str = "") -> dict:
     return {
-        "slides": [
-            {"index": i, "title": {"text": ""}, "text_items": [{"text": t}]}
-            for i, t in enumerate(slides, start=1)
-        ]
+        "index": i,
+        "title": {"text": title, "shape_id": 1, "bbox_emu": None},
+        "text_items": [{"text": "\n".join(lines), "shape_id": 2, "element_type": "text_box",
+                        "bbox_emu": {"left": 0, "top": 0, "width": 10, "height": 10}}],
+        "notes": notes,
     }
 
 
-def _issue(kind: str, original: str, o: int = 1, n: int = 1) -> QaIssue:
-    return QaIssue(
-        original_slide=o,
-        new_slide=n,
-        issue_type=kind,
-        element="bullet",
-        description="test",
-        original_value=original,
-        new_value="not found",
-    )
+def _plan(orig: list[dict], new: list[dict]):
+    o = [index_slide(s) for s in orig]
+    n = [index_slide(s) for s in new]
+    groups = align(o, n)
+    find_candidates(groups, n)
+    return groups
 
 
-def test_verify_drops_invented_and_relocates_moved_content():
-    orig = _deck("Strategic pillars: Growth, Brand, People", "Enablers: Data platform, Operations")
-    new = _deck("Our strategic pillars: Growth, Brand, People", "Agenda", "Enablers: Data platform, Operations")
-    issues = [
-        _issue("Missing content", "Sustainability pillar and Innovation enabler"),  # invented
-        _issue("Missing content", "Enablers: Data platform, Operations", o=2, n=2),  # moved to 3
-        _issue("Missing content", "Strategic pillars: Growth, Brand, People"),  # present on 1
+IDS_ORIG = [
+    _slide(1, "IDS communications & marketing 2026", "Annual plan for the leadership team"),
+    _slide(2, "Agenda", "Market context", "Strategic pillars", "Budget"),
+    _slide(3, "Strategic pillars", "Managed IT services", "Cloud migration",
+           "Remote & Onsite technical support", "Enablers: partner network, certified engineers"),
+    _slide(4, "Market context", "Mid-market demand grew 14% in 2025", "Competitors: Atos, Comarch"),
+    _slide(5, "Budget", "Total budget 1.2M EUR", "Events 35%, digital 45%, content 20%"),
+    _slide(6, "Delivery", "Time from commissioning:", "4 weeks for standard rollouts"),
+]
+IDS_NEW = [
+    _slide(1, "IDS Communications & Marketing 2026", "Annual plan for the leadership team"),
+    _slide(2, "Agenda", "1. Market context", "2. Strategic pillars", "3. Budget"),
+    _slide(3, "Market context", "Mid-market demand **grew 14%** in 2025",
+           "Competitors:", "Atos", "Comarch"),
+    _slide(4, "Our strategic pillars", "1. Managed IT services", "2. Cloud migration",
+           "3. Remote & Onsite", "technical support"),
+    _slide(5, "Enablers", "Partner network", "Certified engineers"),
+    _slide(6, "Budget", "Total budget 1.2M EUR", "Events 35% | Digital 40% | Content 25%"),
+    _slide(7, "Remote & Onsite technical support", "24/7 helpdesk", "Engineers on site within 48h"),
+    _slide(8, "Delivery", "Time from commissioning", "4 weeks for standard rollouts"),
+]
+
+
+def test_alignment_follows_content_and_splits():
+    groups = {g.orig.index: g.new for g in _plan(IDS_ORIG, IDS_NEW)}
+    assert groups[3][0] == 4 and 5 in groups[3]  # pillars split into pillars + enablers
+    assert 7 not in groups[3]  # unrelated detail slide is not pulled in
+    assert groups[4] == [3]  # market context moved earlier
+    assert groups[6] == [8]
+
+
+def test_design_only_changes_are_not_candidates():
+    by_orig = {g.orig.index: g for g in _plan(IDS_ORIG, IDS_NEW)}
+    for i in (1, 2, 3, 4, 6):  # numbering, bold, line breaks, case, trailing colon, split
+        assert by_orig[i].candidates == [], (i, [u.text for u, _ in by_orig[i].candidates])
+
+
+def test_changed_numbers_are_candidates():
+    budget = {g.orig.index: g for g in _plan(IDS_ORIG, IDS_NEW)}[5]
+    assert len(budget.candidates) == 1
+    unit, missing = budget.candidates[0]
+    assert "digital 45%" in unit.text and set(missing) == {"45", "20"}
+
+
+def test_content_moved_far_away_is_a_relocation_not_a_loss():
+    orig = [_slide(1, "Overview", "Revenue grew 12% to 4.5M EUR", "Headcount stable at 140")]
+    new = [
+        _slide(1, "Overview", "Revenue grew 12% to 4.5M EUR"),
+        _slide(2, "Team", "Hiring plan"),
+        _slide(3, "Appendix", "Other facts"),
+        _slide(4, "Closing", "Thanks"),
+        _slide(5, "Contact", "Email us"),
+        _slide(6, "People", "Headcount stable at 140 employees"),
     ]
-    kept, dropped = _verify_issues(issues, orig, new)
-    assert dropped == 1
-    assert [i.issue_type for i in kept] == ["Relocation note", "Relocation note"]
-    assert kept[0].new_slide == 3
+    g = _plan(orig, new)[0]
+    assert g.candidates == []
+    assert [where for _, where in g.relocated] == [6]
 
 
-def test_verify_keeps_real_loss_and_drops_false_mismatch():
-    orig = _deck("Revenue grew 12% to 4.5 million in Poland")
-    new = _deck("Revenue grew 12% to 4.5 million")
-    real = _issue("Missing content", "Revenue grew 12% to 4.5 million in Poland")
-    mismatch = _issue("Data mismatch", "12% 4.5 million")
-    kept, dropped = _verify_issues([real, mismatch], orig, new)
-    assert dropped == 1  # all quoted numbers are present on the new slide
-    assert kept[0].issue_type == "Needs verification"  # most, not all, text survived
