@@ -523,6 +523,7 @@ async def run_pptx_qa(
     clean: list[str] = []
     comments: list[str] = []
     n_batches = max(1, (len(orig["slides"]) + BATCH_SLIDES - 1) // BATCH_SLIDES)
+    failed = 0
 
     for bi, start in enumerate(range(0, len(orig["slides"]), BATCH_SLIDES)):
         yield {
@@ -534,6 +535,13 @@ async def run_pptx_qa(
             batch = await _compare_batch(client, model, orig, new, start, BATCH_SLIDES)
         except Exception as e:
             logger.exception("QA batch failed")
+            failed += 1
+            if n_batches == 1 or (failed == bi + 1 and failed >= 2):
+                yield {
+                    "type": "error",
+                    "message": f"The content comparison failed, so no report was written: {str(e)[:200]}",
+                }
+                return
             yield {"type": "warning", "message": f"Batch {bi + 1} comparison failed: {e}"}
             continue
         alignments.extend(batch.alignments)

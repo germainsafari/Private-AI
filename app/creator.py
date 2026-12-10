@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass, field
 from typing import AsyncIterator
 
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 
 import deck_client
 from docspec import (
@@ -45,6 +45,11 @@ MAX_REPORT_SECTIONS = int(os.getenv("MAX_REPORT_SECTIONS", "16"))
 SECTION_CONCURRENCY = int(os.getenv("SECTION_CONCURRENCY", "6"))
 CONTEXT_CHARS_OUTLINE = int(os.getenv("CREATE_CONTEXT_CHARS", "60000"))
 CONTEXT_CHARS_SECTION = int(os.getenv("CREATE_SECTION_CONTEXT_CHARS", "24000"))
+
+MODEL_OFFLINE = (
+    "The AI model server is offline or still starting (the GPU PC, Docker or the tunnel is down). "
+    "Try again in a few minutes, or ask the admin to restart it."
+)
 
 DECK_ENGINE_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".xlsm", ".csv", ".txt", ".md", ".json",
                           ".png", ".jpg", ".jpeg", ".webp"}
@@ -179,6 +184,17 @@ class Creator:
         self.client = client
         self.model = model
 
+    async def model_unreachable(self) -> str:
+        """Fast check so a downed model fails in seconds instead of hanging on 60 s retry backoffs."""
+        try:
+            await self.client.with_options(max_retries=0, timeout=10).models.list()
+        except (APIConnectionError, APITimeoutError):
+            return MODEL_OFFLINE
+        except APIStatusError as e:
+            if e.status_code >= 500:
+                return MODEL_OFFLINE
+        return ""
+
     async def intent(self, req: CreateRequest) -> Intent:
         has_files = bool(req.files)
         p = req.prompt
@@ -237,6 +253,10 @@ class Creator:
             yield {"type": "chat"}
             return
         yield _progress("Understanding the request…", 2)
+        down = await self.model_unreachable()
+        if down:
+            yield {"type": "error", "message": down}
+            return
         intent = await self.intent(req)
         action: Action = intent.action
         if action == "chat":
