@@ -13,7 +13,11 @@ Compare an **original client `.pptx`** to a **redesigned `.pptx`**:
 3. Align and compare in [`app/pptx_compare.py`](../app/pptx_compare.py), splitting the work so the local model only judges:
    - **Alignment (code):** each original slide is matched to the new slide that shares the most distinctive words and numbers (IDF-weighted). Adjacent new slides are added only when they carry more of that slide's content (splits). Unrelated slides are never paired just because they mention the same topic.
    - **Candidates (code):** each line, table row, chart series and note line of the original is normalised (numbering, bullets, line breaks, case and punctuation removed; box size and bold are never seen). It becomes a candidate only if its words or any of its numbers are missing from the matched new slides. Content found on a distant slide is a relocation note, not a loss.
-   - **Judgment (LLM):** for candidates only, the model answers reworded / design-only / changed / lost / needs a visual check. Findings always quote the original text from the extraction, so the model cannot invent them.
+   - **Copy-paste slips (code):** a title or passage on a new slide that belongs to a *different* original slide (and not to its own) is reported as **Wrong content**, e.g. a slide that kept its layout but got a neighbour's title.
+   - **Instructions (code + LLM):** text like "don't work on this", "just small adjustment" or "position this as…" is treated as a note to the designer or presenter, not client content. It is listed as a comment and flagged only if it is still visible on the new slide.
+   - **Pictures (code):** large pictures are compared by fingerprint (SHA-1). The same image under a new name passes. A replaced image, or one rebuilt as native text or charts, becomes **Needs verification**. Full-bleed backgrounds are ignored.
+   - **Off-canvas text:** original text boxes that sat outside the slide (never visible) are reported as **Needs verification**, not as a loss.
+   - **Judgment (LLM):** for candidates only, the model answers reworded / design-only / changed / lost / instruction. It may dismiss a candidate only by quoting new-slide text that is really there and shares the passage's key words or numbers; otherwise the candidate is reported. Findings always quote the original text from the extraction, so the model cannot invent them.
 4. Emit a **short** markdown issues list by default (or a **long** report). Optional **screenshots** when LibreOffice is available and the user asks.
 
 Defaults match the skill (do not ask): screenshots **off**, short report, formatting audit **on**. Override only when the prompt says so (`with screenshots`, `full report`, `only check content`, …).
@@ -45,7 +49,8 @@ Requires LibreOffice (`SOFFICE_PATH` or `soffice` on PATH). On Vercel this is us
 
 Vercel rejects request bodies above about 4.5 MB (HTTP 413), which two image-heavy decks easily exceed.
 Before uploading for QA, the browser (JSZip) replaces every file under `ppt/media/`, `ppt/embeddings/`,
-`ppt/fonts/` and `docProps/thumbnail*` with a 1-byte placeholder. Slide XML, chart caches, notes and
+`ppt/fonts/` and `docProps/thumbnail*` with its 40-character SHA-1 fingerprint, so identical pictures still
+match across the two decks. Slide XML, chart caches, notes and
 image positions/sizes are untouched, so the extraction and font audit are identical; in testing, two
 8.8 MB decks became 30 KB each. Screenshots (local only) still need the full files: use the API directly.
 

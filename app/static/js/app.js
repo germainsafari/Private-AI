@@ -791,14 +791,18 @@
   const PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
   const PPTX_HEAVY_PART = /^(ppt\/(media|embeddings|fonts)\/|docProps\/thumbnail)/i;
 
-  // Content QA reads slide XML only, so binary media can be swapped for a placeholder byte.
+  // Content QA reads slide XML only, so binary media is swapped for its SHA-1 fingerprint:
+  // tiny to upload, yet the same picture still matches across both decks and a replaced one does not.
   const slimPptxForQa = async (file, name) => {
     if (!window.JSZip) return file;
     const zip = await window.JSZip.loadAsync(file);
-    const placeholder = new Uint8Array([0]);
-    Object.keys(zip.files).forEach((path) => {
-      if (!zip.files[path].dir && PPTX_HEAVY_PART.test(path)) zip.file(path, placeholder);
-    });
+    const heavy = Object.keys(zip.files).filter((p) => !zip.files[p].dir && PPTX_HEAVY_PART.test(p));
+    for (const path of heavy) {
+      const bytes = await zip.file(path).async("uint8array");
+      const digest = await crypto.subtle.digest("SHA-1", bytes);
+      const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+      zip.file(path, hex);
+    }
     const blob = await zip.generateAsync({
       type: "blob",
       compression: "DEFLATE",

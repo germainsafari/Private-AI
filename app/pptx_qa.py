@@ -31,6 +31,8 @@ from pptx_compare import (
     align,
     collapse_similar,
     find_candidates,
+    find_copies,
+    instruction_notes,
     index_slide,
     judge_group,
     picture_checks,
@@ -425,7 +427,8 @@ async def run_pptx_qa(
     yield {"type": "progress", "message": "Matching slides by content…", "pct": 32}
     ow, oh = orig.get("slide_width_emu") or 0, orig.get("slide_height_emu") or 0
     o_idx = [index_slide(s, ow, oh) for s in orig["slides"]]
-    n_idx = [index_slide(s) for s in new["slides"]]
+    nw, nh = new.get("slide_width_emu") or 0, new.get("slide_height_emu") or 0
+    n_idx = [index_slide(s, nw, nh) for s in new["slides"]]
     new_by_index = {s.index: s for s in n_idx}
     groups = align(o_idx, n_idx)
     find_candidates(groups, n_idx)
@@ -441,7 +444,11 @@ async def run_pptx_qa(
         + ("" if g.confident else " (low confidence)")
         for g in groups
     ]
-    issues: list[QaIssue] = picture_checks(groups, new_by_index)
+    instruction_comments, issues = instruction_notes(groups, new_by_index)
+    comments += instruction_comments
+    issues += picture_checks(groups, new_by_index)
+    copies = find_copies(groups, o_idx, n_idx)
+    issues += copies
     for g in groups:
         if not g.confident and g.candidates:
             issues.append(
@@ -487,8 +494,13 @@ async def run_pptx_qa(
             return await judge_group(client, model, g, new_by_index, comments)
 
     tasks = [asyncio.create_task(_judge(g)) for g in to_judge]
+    copied_titles = {i.original_slide for i in copies if i.element == "title"}
     for done, fut in enumerate(asyncio.as_completed(tasks), start=1):
-        issues.extend(await fut)
+        found, recognised = await fut
+        issues.extend(
+            i for i in found if not (i.element == "title" and i.original_slide in copied_titles)
+        )
+        comments.extend(recognised)
         yield {
             "type": "progress",
             "message": f"Reviewed {done}/{len(tasks)} slide(s) with changes…",

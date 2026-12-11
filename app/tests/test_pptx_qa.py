@@ -5,7 +5,14 @@ from io import BytesIO
 from pptx import Presentation
 from pptx.util import Inches, Pt
 
-from pptx_compare import align, find_candidates, index_slide
+from pptx_compare import (
+    align,
+    find_candidates,
+    find_copies,
+    index_slide,
+    instruction_notes,
+    picture_checks,
+)
 from pptx_qa import parse_scope, pair_decks, pptx_qa_available, wants_pptx_qa
 from skills.pptx_content_qa.scripts.check_fonts_and_language import audit_bytes
 from skills.pptx_content_qa.scripts.extract_content import extract_deck_bytes
@@ -179,6 +186,81 @@ def test_changed_numbers_are_candidates():
     assert len(budget.candidates) == 1
     unit, missing = budget.candidates[0]
     assert "digital 45%" in unit.text and set(missing) == {"45", "20"}
+
+
+def _idx(slides: list[dict], w: int = 1000, h: int = 1000):
+    return [index_slide(s, w, h) for s in slides]
+
+
+def test_text_pasted_from_another_slide_is_wrong_content():
+    orig = [
+        _slide(1, "Three Eras of Industrial Progress", "Automate processes", "Digitize and optimize"),
+        _slide(2, "Market signal", "Strategic partnerships across power and cooling vendors"),
+        _slide(3, "India's Next Role", "Execution, Digital, Systems Innovation"),
+    ]
+    new = [
+        _slide(1, "India's Next Role", "Automate processes", "Digitize and optimize"),
+        _slide(2, "Market signal", "Strategic partnerships across power and cooling vendors"),
+        _slide(3, "India's Next Role", "Execution, Digital, Systems Innovation"),
+    ]
+    o, n = _idx(orig), _idx(new)
+    groups = align(o, n)
+    issues = find_copies(groups, o, n)
+    assert [(i.original_slide, i.element, i.issue_type) for i in issues] == [(1, "title", "Wrong content")]
+    assert "original slide 3" in issues[0].description
+
+
+def test_designer_instructions_are_not_content():
+    orig = [_slide(1, "Control stack", "Field sensors and PLC layers",
+                   "This one was done by us, so don't work on it")]
+    new = [_slide(1, "Control stack", "Field sensors and PLC layers")]
+    o, n = _idx(orig), _idx(new)
+    groups = align(o, n)
+    find_candidates(groups, n)
+    assert groups[0].candidates == []
+    comments, issues = instruction_notes(groups, {s.index: s for s in n})
+    assert comments and not issues
+
+
+def test_scattered_words_are_not_a_relocation():
+    orig = [_slide(1, "Why this matters now", "Competitors repositioning quickly",
+                   "Moving to AI data-center", "infrastructure integration")]
+    new = [
+        _slide(1, "Why this matters now", "Competitors repositioning quickly", "Strategic partnerships"),
+        _slide(2, "Agenda", "Intro"),
+        _slide(3, "Agenda two", "More"),
+        _slide(4, "Agenda three", "More again"),
+        _slide(5, "The market is already moving", "AI data centers as IT assets",
+               "AI infrastructure players", "System integration partners"),
+    ]
+    g = _plan(orig, new)[0]
+    assert [u.text for u, _ in g.candidates] == ["Moving to AI data-center infrastructure integration"]
+
+
+def _with_picture(slide: dict, sha: str, share: float = 0.4) -> dict:
+    side = int((share ** 0.5) * 1000)
+    slide["images"] = [{"name": f"Picture {sha}", "shape_id": 9, "sha1": sha,
+                        "bbox_emu": {"left": 0, "top": 0, "width": side, "height": side}}]
+    return slide
+
+
+def test_picture_checks_use_fingerprints_not_names():
+    orig = [_with_picture(_slide(1, "Lifecycle", "SDLC to ADLC overview"), "aaa"),
+            _with_picture(_slide(2, "Advantage", "India ER&D structural advantage"), "bbb"),
+            _with_picture(_slide(3, "Closing", "Thank you all"), "ccc", share=1.0)]
+    new = [_with_picture(_slide(1, "Lifecycle", "SDLC to ADLC overview"), "aaa"),
+           _with_picture(_slide(2, "Advantage", "India ER&D structural advantage"), "zzz"),
+           _with_picture(_slide(3, "Closing", "Thank you all"), "yyy", share=1.0)]
+    o, n = _idx(orig), _idx(new)
+    issues = picture_checks(align(o, n), {s.index: s for s in n})
+    assert [(i.original_slide, i.issue_type) for i in issues] == [(2, "Needs verification")]
+
+
+def test_offcanvas_text_is_marked():
+    slide = _slide(1, "Challenge", "Grid access and permitting takes 18-24 months")
+    slide["text_items"][0]["bbox_emu"] = {"left": 1200, "top": 0, "width": 100, "height": 100}
+    unit = next(u for u in index_slide(slide, 1000, 1000).units if u.element == "text")
+    assert unit.offcanvas
 
 
 def test_content_moved_far_away_is_a_relocation_not_a_loss():

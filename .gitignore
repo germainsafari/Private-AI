@@ -45,3 +45,6 @@ htmlcov/
 *.swo
 .DS_Store
 Thumbs.db
+
+# client decks used for QA comparisons
+claude comparison/

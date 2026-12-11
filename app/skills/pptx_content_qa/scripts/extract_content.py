@@ -260,9 +260,14 @@ def extract_slide(slide, slide_index):
         if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
             bbox = _bbox(shape, transforms)
             try:
+                sha1 = shape.image.sha1
+            except Exception:
+                sha1 = None
+            try:
                 images.append({
                     "name": shape.name,
                     "shape_id": shape.shape_id,
+                    "sha1": sha1,
                     "element_type": "picture",
                     "width_in": round(shape.width / 914400, 2) if shape.width else None,
                     "height_in": round(shape.height / 914400, 2) if shape.height else None,
